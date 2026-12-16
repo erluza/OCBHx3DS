@@ -44,7 +44,7 @@ Classic Beta 1.7.3 terrain; also experimental and Nintendo DSi only for the same
 
 **On DSi Both Java 1.2.5 and Beta 1.7.3 terrain modes currently run at 30 FPS on the Nintendo DSi because 60 FPS is still too demanding for them right now**
 
-**(Planned for Bringing both Java 1.2.5 and Beta 1.7.3 terrain generation to the original Nintendo DS is planned, once the codebase is further optimized to port them)**
+**Planned for Bringing both Java 1.2.5 and Beta 1.7.3 terrain generation to the original Nintendo DS is planned**
 
 ---
 
