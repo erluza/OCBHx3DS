@@ -884,6 +884,15 @@ bool RenderEngine::loadTextureStreamInto(const std::string &s, int_t texture, st
 		// request is 32KB -- comfortably inside the ~126KB that was free --
 		// so it uploads at full colour and alpha fidelity, just softer, the
 		// same trade terrain.png already makes.
+#ifdef DSI_3DS_BUILD
+		// Native 3DS: keep every texture at its original resolution and colour
+		// depth. PICA200 has 6 MB of texture memory and RenderAPI_DSI uploads
+		// the untouched RGBA8 source directly, so none of the DSi VRAM
+		// workarounds (halving atlases, median-cut palettes) apply.
+		bool terrainMedianCut = false;
+		bool itemsMedianCut = false;
+		bool guiLoadedFullRes = false;
+#else
 		bool halveThisImage = normalizedPath == "/terrain.png" || normalizedPath == "/gui/items.png" ||
 			dsiIsDownscalableGuiBackground(normalizedPath) || dsiIsDownscalableWorldTexture(normalizedPath);
 		// See DSI_TERRAIN_FULL_RES (DsiWorldTuning.h): real 16x16 tiles, as an
@@ -939,6 +948,7 @@ bool RenderEngine::loadTextureStreamInto(const std::string &s, int_t texture, st
 #endif
 		if (halveThisImage)
 			image = dsiDownscaleAtlasHalf(std::move(image));
+#endif // DSI_3DS_BUILD
 #endif
 #ifdef WII_PLATFORM
 		// Bring-up diagnostic. getTexture swallows every failure into
@@ -1029,12 +1039,14 @@ bool RenderEngine::loadTextureStreamInto(const std::string &s, int_t texture, st
 			}
 			dsiPrewarmTerrainTiles(static_cast<int>(texture), tiles.data(), static_cast<int>(tiles.size()));
 		}
+#ifndef DSI_3DS_BUILD
 		if (guiLoadedFullRes && !renderTextureIsValid(texture))
 		{
 			s_guiForceHalf.insert(normalizedPath);
 			MC_LOG_INFO("dsi", "%s: full-size upload failed; halved from now on\n", normalizedPath.c_str());
 			loaded = false;
 		}
+#endif
 #else
 		setupTexture(uploadImage, texture, isTileAtlasResource(s), isTerrainAlphaFixResource(s));
 #endif

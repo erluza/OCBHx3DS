@@ -900,6 +900,7 @@ namespace
 void dsiPrepareForExit()
 {
     soundDisable();
+#ifndef DSI_3DS_BUILD
     for (int channel = 0; channel < 4; ++channel)
     {
         while (dmaBusy(channel))
@@ -907,6 +908,7 @@ void dsiPrepareForExit()
         }
         DMA_CR(channel) = 0;
     }
+#endif
     swiWaitForVBlank();
     swiWaitForVBlank();
 }

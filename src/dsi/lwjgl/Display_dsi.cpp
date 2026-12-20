@@ -25,6 +25,9 @@
 //     256x192, so setDisplayMode() has nothing to apply.
 #ifdef DSI_PLATFORM
 #include "platform/Profiler.h"
+#ifdef DSI_3DS_BUILD
+extern "C" bool ctrShouldExit(void);
+#endif
 
 // RenderAPI_DSI.cpp
 void dsiCheckMatrixStacks();
@@ -105,7 +108,13 @@ DisplayMode getDisplayMode()
 void setTitle(const jstring&) {}
 void setFullscreen(bool) {}
 
-bool isCloseRequested() { return g_closeRequested; }
+bool isCloseRequested() {
+#ifdef DSI_3DS_BUILD
+	return g_closeRequested || ctrShouldExit();
+#else
+	return g_closeRequested;
+#endif
+}
 bool isVisible() { return true; }
 bool isActive() { return true; }
 

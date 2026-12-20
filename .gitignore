@@ -393,3 +393,7 @@ Java_DS_DSi/
 build_assets/
 bin/OptiCraft/
 /*.jar
+
+# Native Nintendo 3DS build outputs and local tools
+/dist/
+/.tools/

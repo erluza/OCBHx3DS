@@ -1063,7 +1063,11 @@ bool WorldRenderer::dsiBuildRendererStep(int_t blockBudget)
 		// Disarmed again right after captureFastPreconverted() below, the
 		// only consumer of what this lets through -- see the flag's own
 		// comment (Tessellator.h). No return sits between the two.
+#ifdef DSI_3DS_BUILD
+		tessellator->dsiTerrainFastEmit = false; // 3DS: float path captured straight to PICA renderer
+#else
 		tessellator->dsiTerrainFastEmit = true;
+#endif
 		// Non-cube faces merged across this step (RenderBlocks.cpp), opaque pass.
 		RenderBlocks::dsiFaceMergeBegin(dsiBuildPass == 0);
 #if PLATFORM_ENABLE_GREEDY_MESH
@@ -2394,6 +2398,9 @@ bool WorldRenderer::dsiHasStaleTileParts() const
 
 void WorldRenderer::dsiRetryStuckLiveMesh()
 {
+#ifdef DSI_3DS_BUILD
+	return;
+#endif
 	for (int p = 0; p < 2; ++p)
 	{
 		if (!dsiLiveRetryPtr || dsiLiveRetryPtr[p].stage >= 2)

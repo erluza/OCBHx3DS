@@ -1073,6 +1073,8 @@ volatile std::uint16_t *bitmapVram()
 {
 #ifdef DSI_CANVAS_TEST
 	return dsi_canvas_test::vram;
+#elif defined(DSI_3DS_BUILD)
+	return reinterpret_cast<volatile std::uint16_t *>(ctrSubBgVram());
 #else
 	return reinterpret_cast<volatile std::uint16_t *>(0x06200000);
 #endif

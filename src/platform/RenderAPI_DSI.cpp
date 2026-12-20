@@ -8,6 +8,9 @@
 #include "dsi/minecraft/DsiCapturedMeshRepack.h"
 #include "dsi/DsiEarlyInit.h"
 #include "dsi/tuning/DsiWorldTuning.h"
+#ifdef DSI_3DS_BUILD
+#include "ctr/ctr_bridge.h"
+#endif
 
 #include <array>
 #include <nds.h>
@@ -647,6 +650,13 @@ struct DsiTexture
 	int vramName = 0;
 	DsiPixelCopy rgba; // width*height, DS ARGB1555 (bit 15 = opaque) or indices + palette:
 	                   // all the hardware shows (5 bits a channel, 1-bit alpha)
+#ifdef DSI_3DS_BUILD
+	// Native 3DS: the untouched RGBA8 source pixels, uploaded as PICA200
+	// RGBA8 directly so textures keep the PNG's original quality (no DS
+	// 15-bit/palette quantization, no compression). The DS-format copy above
+	// is still maintained for the CPU-side bottom-screen readers.
+	std::vector<std::uint8_t> sourceRgba;
+#endif
 	// Established once by a genuine full-image upload (renderTextureImageRgba)
 	// and then REUSED, not rebuilt, by every later sub-image patch
 	// (renderTextureSubImageRgba) -- see the long comment on
@@ -1699,6 +1709,15 @@ bool uploadTexture(int name, DsiTexture& tex, bool forceRebuildPalette)
 {
 	if (tex.width <= 0 || tex.height <= 0 || tex.rgba.empty())
 		return false;
+#ifdef DSI_3DS_BUILD
+	if (tex.sourceRgba.size() == static_cast<std::size_t>(tex.width) * static_cast<std::size_t>(tex.height) * 4u)
+	{
+		if (!ctrGlUploadTextureRgba(name, tex.width, tex.height, tex.sourceRgba.data(), tex.clamp, tex.blur))
+			return false;
+		tex.paletted = false;
+		return true;
+	}
+#endif
 
 	int param = 0;
 	if (!tex.clamp)
@@ -2072,6 +2091,16 @@ std::uint32_t dsiTileChecksum(const DsiTexture& atlas, int tile, int tileSize)
 {
 	const int x0 = (tile & 15) * tileSize, y0 = (tile >> 4) * tileSize;
 	std::uint32_t hash = 2166136261u;
+#ifdef DSI_3DS_BUILD
+	if (atlas.sourceRgba.size() == static_cast<std::size_t>(atlas.width) * atlas.height * 4u)
+	{
+		for (int y = 0; y < tileSize; ++y)
+			hash = dsiFnv1a(hash,
+				&atlas.sourceRgba[((std::size_t)(y0 + y) * atlas.width + x0) * 4u],
+				(std::size_t)tileSize * 4u);
+		return hash;
+	}
+#endif
 #if defined(DSI_NTR_BUILD)
 	if (atlas.vramName != 0)
 	{
@@ -2161,6 +2190,31 @@ bool dsiCreateTerrainTile(const DsiTexture& atlas, int tile)
 	const bool paletted = atlas.paletted && atlas.stableQuantShift >= 0 && atlas.stablePalette.size() > 1;
 	const int param = GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T;
 	int uploaded = 0;
+#ifdef DSI_3DS_BUILD
+	if (atlas.sourceRgba.size() == static_cast<std::size_t>(atlas.width) * atlas.height * 4u)
+	{
+		std::vector<std::uint8_t> tileRgba(static_cast<std::size_t>(ts) * ts * 4u);
+		for (int y = 0; y < ts; ++y)
+			std::memcpy(&tileRgba[(std::size_t)y * ts * 4u],
+				&atlas.sourceRgba[((std::size_t)(y0 + y) * atlas.width + x0) * 4u],
+				(std::size_t)ts * 4u);
+		uploaded = ctrGlUploadTextureRgba(name, ts, ts, tileRgba.data(), false, false) ? 1 : 0;
+		const std::uint32_t format = uploaded ? 1u : 0u;
+		if (!uploaded)
+		{
+			glDeleteTextures(1, &name);
+			MC_LOG_INFO("dsi", "tile texture %d not created (%dpx)\n", tile, ts);
+			return false;
+		}
+		g_tileCache.name[tile] = name;
+		g_tileCache.format[tile] = format;
+		g_tileCache.paletted[tile] = false;
+		g_tileCache.checksum[tile] = dsiTileChecksum(atlas, tile, ts);
+		++g_tileCache.readyCount;
+		g_tileCache.vramBytes += (std::size_t)ts * ts * 4u;
+		return true;
+	}
+#endif
 	glBindTexture(0, name);
 	if (paletted)
 	{
@@ -2597,6 +2651,11 @@ void dsiSetGeometryReserve(int polys, int verts, int hudPolys, int hudVerts)
 
 void dsiTerrainGuardBegin(bool nearViewer)
 {
+#ifdef DSI_3DS_BUILD
+	(void)nearViewer;
+	g_dsiTerrainGuardActive = false;
+	return;
+#endif
 	// Far sections stop at the full reserve (entities, hand, HUD, menu); the
 	// ring around the viewer may also use the entities' share, never the
 	// HUD's: a near hole is worse than a far one, a missing HUD worse still.
@@ -2639,6 +2698,9 @@ inline bool dsiTerrainGuardAdmit(int quads)
 
 bool dsiTerrainGeometryFull()
 {
+#ifdef DSI_3DS_BUILD
+	return false; // PICA200 has no 2048-poly/6144-vertex frame limit
+#endif
 	const int polys = GFX_POLYGON_RAM_USAGE & 0x0FFF;
 	const int verts = GFX_VERTEX_RAM_USAGE & 0x1FFF;
 	return polys >= 2048 - g_dsiGeomReservePolys || verts >= 6144 - g_dsiGeomReserveVerts;
@@ -3324,9 +3386,13 @@ bool drawInterleavedMeshFast(const RenderInterleavedMesh& mesh)
 // to the per-vertex path for anything drawInterleavedMeshFast() declined.
 bool drawInterleavedMesh(const RenderInterleavedMesh& mesh)
 {
+#ifdef DSI_3DS_BUILD
+	return drawInterleavedMeshSlow(mesh);
+#else
 	if (drawInterleavedMeshFast(mesh))
 		return true;
 	return drawInterleavedMeshSlow(mesh);
+#endif
 }
 
 } // namespace
@@ -5409,6 +5475,16 @@ void dsiFastCompileSeal(RenderCapturedMesh& acc, int& stage, int& cursor)
 PLATFORM_NTR_ARM_CODE bool dsiRepackCapturedMeshStep(RenderCapturedMesh& mesh, int terrainTextureId, int vertexBudget,
 	int& stage, int& cursor, int& retryCount, bool groupFaces)
 {
+#ifdef DSI_3DS_BUILD
+	// Native 3DS: keep raw float meshes; the PICA renderer handles captured
+	// meshes directly (no DS v16/t16 repack / GX FIFO compilation).
+	(void)terrainTextureId; (void)vertexBudget; (void)retryCount; (void)groupFaces;
+	mesh.positionIsV16 = false;
+	mesh.texCoordIsT16 = false;
+	stage = 2;
+	cursor = 0;
+	return true;
+#endif
 	++g_dsiCompiledWriteSerial;
 	if (mesh.empty())
 	{
@@ -6660,16 +6736,28 @@ void renderColor4f(float r, float g, float b, float a)
 	}
 	g_poly.alpha31 = s_alpha31;
 	markPolyDirty();
+#ifdef DSI_3DS_BUILD
+	ctrGlSetColor3f(r, g, b);
+#else
 	GFX_COLOR = g_dsiColorMemo.get(r, g, b);
+#endif
 }
 
 void renderColor3f(float r, float g, float b)
 {
+#ifdef DSI_3DS_BUILD
+	ctrGlSetColor3f(r, g, b);
+#else
 	GFX_COLOR = g_dsiColorMemo.get(r, g, b);
+#endif
 }
 
 void renderNormal3f(float x, float y, float z)
 {
+#ifdef DSI_3DS_BUILD
+	ctrGlSetNormal3f(x, y, z);
+	return;
+#endif
 	static std::uint32_t s_x = 0xffffffffu, s_y = 0xffffffffu, s_z = 0xffffffffu;
 	static u32 s_packed = 0;
 	const std::uint32_t bx = dsiFloatBits(x), by = dsiFloatBits(y), bz = dsiFloatBits(z);
@@ -6722,6 +6810,12 @@ void renderDeleteTextures(int count, const int* textures)
 // instead of running once per renderTextureSubImageRgba() call.
 void dsiFlushPendingUpload(int name, DsiTexture& tex)
 {
+#ifdef DSI_3DS_BUILD
+	// The full-quality RGBA8 shadow carries the patched rectangle; re-upload
+	// it directly (and skip the DSi palette/VRAM choreography entirely).
+	tex.allocated = uploadTexture(name, tex, false);
+	return;
+#endif
 	// Real-hardware evidence (the vram= diagnostic added alongside this):
 	// once VRAM pressure first forces a forceHighPrecision texture
 	// (terrain.png) onto the paletted fallback, it never gets room back --
@@ -6821,6 +6915,20 @@ void renderTextureSubImageRgba(int level, int x, int y, int width, int height, c
 	DsiTexture* tex = textureSlot(g_boundTexture);
 	if (!tex || !tex->allocated || !dsiHasPixelCopy(*tex))
 		return;
+
+#ifdef DSI_3DS_BUILD
+	if (tex->sourceRgba.size() == static_cast<std::size_t>(tex->width) * tex->height * 4u &&
+		x >= 0 && y >= 0 && width > 0 && height > 0 &&
+		x + width <= tex->width && y + height <= tex->height)
+	{
+		for (int row = 0; row < height; ++row)
+		{
+			const std::uint8_t* srcRow = static_cast<const std::uint8_t*>(pixels) + (std::size_t)row * width * 4;
+			std::memcpy(&tex->sourceRgba[((std::size_t)(y + row) * tex->width + x) * 4u],
+				srcRow, (std::size_t)width * 4u);
+		}
+	}
+#endif
 
 #if defined(DSI_NTR_BUILD)
 	if (tex->vramName != 0 && !tex->medianCutPalette) // (no longer happens: see dsiMoveIndexImageToVram())
@@ -6975,6 +7083,13 @@ void renderTextureImageRgba(int level, int width, int height, const void* pixels
 	tex->rgba.clear();
 	tex->quantizedCopy = false;
 	tex->vramName = 0;
+#ifdef DSI_3DS_BUILD
+	if (pixels != nullptr && width > 0 && height > 0)
+		tex->sourceRgba.assign(static_cast<const std::uint8_t*>(pixels),
+			static_cast<const std::uint8_t*>(pixels) + (std::size_t)width * height * 4u);
+	else
+		tex->sourceRgba.clear();
+#endif
 	tex->rgba.argb.resize((std::size_t)width * height);
 	convertRgba8ToDs(static_cast<const std::uint8_t*>(pixels), tex->rgba.argb.data(), width * height);
 	renderTextureFinishFullLoad(tex, width, height);
@@ -6997,6 +7112,13 @@ void renderTextureImageRgbaInPlace(int width, int height, void* pixels)
 	tex->rgba.clear();
 	tex->quantizedCopy = false;
 	tex->vramName = 0;
+#ifdef DSI_3DS_BUILD
+	if (pixels != nullptr && width > 0 && height > 0)
+		tex->sourceRgba.assign(static_cast<const std::uint8_t*>(pixels),
+			static_cast<const std::uint8_t*>(pixels) + (std::size_t)width * height * 4u);
+	else
+		tex->sourceRgba.clear();
+#endif
 	const std::size_t count = (std::size_t)width * height;
 	g_argbLend = pixels;
 	g_argbLendBytes = count * 4u;
@@ -7040,6 +7162,12 @@ void renderTextureImageBeginRows(int width, int height)
 	tex->rgba.clear();
 	tex->quantizedCopy = false;
 	tex->vramName = 0;
+#ifdef DSI_3DS_BUILD
+	if (width > 0 && height > 0)
+		tex->sourceRgba.resize((std::size_t)width * height * 4u);
+	else
+		tex->sourceRgba.clear();
+#endif
 #if defined(DSI_NTR_BUILD)
 	// Plain DS: the rows go straight into the 8-bit copy (64 KB for a 256x256
 	// sheet) while they have at most 255 colours -- what compact() makes of the
@@ -7069,6 +7197,10 @@ void renderTextureImageRow(int y, const void* rgbaRow, int width)
 	DsiTexture* tex = textureSlot(g_boundTexture);
 	if (!tex || y < 0 || y >= tex->height || width != tex->width)
 		return;
+#ifdef DSI_3DS_BUILD
+	if (tex->sourceRgba.size() == static_cast<std::size_t>(width) * tex->height * 4u)
+		std::memcpy(&tex->sourceRgba[(std::size_t)y * width * 4u], rgbaRow, (std::size_t)width * 4u);
+#endif
 #if defined(DSI_NTR_BUILD)
 	if (tex->rgba.isCompact())
 	{
@@ -7194,6 +7326,9 @@ bool renderTextureBeginUpload(int texture, int width, int height, int, bool blur
 	tex->stablePalette.clear();
 	tex->stableQuantShift = -1;
 	tex->quantizedCopy = false;
+#ifdef DSI_3DS_BUILD
+	tex->sourceRgba.clear();
+#endif
 	return true;
 }
 
@@ -7253,6 +7388,16 @@ void dsiCommitRenderEngineState()
 // table itself isn't rebuilt from it -- see that comment for why).
 void renderFogf(RenderFogParameter parameter, float value)
 {
+#ifdef DSI_3DS_BUILD
+	switch (parameter)
+	{
+		case RenderFogParameter::Density: ctrGlSetFogParam(0, value); break;
+		case RenderFogParameter::Start:   ctrGlSetFogParam(1, value); break;
+		case RenderFogParameter::End:     ctrGlSetFogParam(2, value); break;
+		default: break;
+	}
+	return;
+#endif
 	switch (parameter)
 	{
 		case RenderFogParameter::Density:
@@ -7277,14 +7422,22 @@ void renderFogf(RenderFogParameter parameter, float value)
 	dsiApplyFogTableIfDirty();
 }
 
-void renderFogi(RenderFogParameter, RenderFogMode)
+void renderFogi(RenderFogParameter, RenderFogMode mode)
 {
+#ifdef DSI_3DS_BUILD
+	ctrGlSetFogMode(static_cast<int>(mode));
+	return;
+#endif
 	// DS fog has no exp/exp2/linear mode switch -- it is whatever shape the
 	// density table encodes. See the fog comment block above.
 }
 
 void renderFogColor(const float* values)
 {
+#ifdef DSI_3DS_BUILD
+	ctrGlSetFogColor(values[0], values[1], values[2]);
+	return;
+#endif
 	// Same memo as renderColor4f() (see there): setupFog() passes the same fog
 	// colour 7-8 times a frame.
 	static std::uint32_t s_bits[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
@@ -7404,6 +7557,10 @@ void renderShadeModel(RenderShadeModel model)
 
 void renderClear(unsigned int mask)
 {
+#ifdef DSI_3DS_BUILD
+	ctrGlClearState(mask);
+	return;
+#endif
 	// libnds clears both colour and depth every frame as part of the render
 	// pipeline itself (there is no separate "clear now" call); RenderClearMask
 	// bits are accepted for API parity but the actual clearing happens via
@@ -7544,6 +7701,13 @@ void renderViewport(int x, int y, int width, int height)
 
 void renderGetViewport(int* values)
 {
+#ifdef DSI_3DS_BUILD
+	values[0] = 0;
+	values[1] = 0;
+	values[2] = 400;
+	values[3] = 240;
+	return;
+#endif
 	// glGetInt(GL_GET_VIEWPORT, ...) is a wider libnds call libnds exposes
 	// for GFX_VIEWPORT read-back; not wired up because nothing in the shared
 	// engine currently calls renderGetViewport() outside of screenshot code
@@ -7739,6 +7903,9 @@ void renderPushMatrix()
 
 void dsiCheckMatrixStacks()
 {
+#ifdef DSI_3DS_BUILD
+	return; // citro3d/renderer stacks are owned by src/ctr/ctr_gl_shim.cpp
+#endif
 	const bool stackError = (GFX_STATUS & GFX_STATUS_MATRIX_STACK_ERROR) != 0;
 	if (!stackError && g_dsiPushDepth[0] == 0 && g_dsiPushDepth[1] == 0 && g_dsiPushDepth[2] == 0)
 		return;
@@ -7905,6 +8072,9 @@ void renderFrustum(double left, double right, double bottom, double top, double 
 {
 	glFrustumf32(floattof32((float)left), floattof32((float)right), floattof32((float)bottom),
 	             floattof32((float)top), floattof32((float)nearValue), floattof32((float)farValue));
+#ifdef DSI_3DS_BUILD
+	ctrGlSetFogFrustum((float)nearValue, (float)farValue);
+#endif
 
 	const float nearF = (float)nearValue;
 	const float farF = (float)farValue;

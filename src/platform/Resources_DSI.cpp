@@ -40,7 +40,7 @@ std::string PlatformResources::audioDir()
 // custom skin fail to load and render as the black/white checkerboard.
 static bool isAbsoluteDevicePath(const std::string& path)
 {
-	return path.rfind("fat:/", 0) == 0 || path.rfind("sd:/", 0) == 0;
+	return path.rfind("fat:/", 0) == 0 || path.rfind("sd:/", 0) == 0 || path.rfind("sdmc:/", 0) == 0;
 }
 
 std::string PlatformResources::resolveExisting(const std::string& path)

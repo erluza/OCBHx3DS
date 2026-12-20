@@ -1,0 +1,155 @@
+# Native Nintendo 3DS build of Danielpro9's OptiCraft Heritage DS/DSi port.
+#
+# The game/render logic stays the DSi codebase; src/ctr/ replaces the DS
+# hardware layer with libctru + citro3d (PICA200) and adapts the two screens
+# to the 3DS panels (400x240 top, 320x240 touch).
+#
+#   make -f Makefile.3ds -j4
+#
+# Output: dist/3ds/OptiCraft.3dsx (+ .smdh when smdhtool is available).
+
+DEVKITPRO ?= /opt/devkitpro
+DEVKITARM ?= $(DEVKITPRO)/devkitARM
+DEVKITPRO_TOOLS ?= $(DEVKITPRO)/tools/bin
+PREFIX ?= $(DEVKITARM)/bin/arm-none-eabi-
+CC := $(PREFIX)gcc
+CXX := $(PREFIX)g++
+LD := $(PREFIX)g++
+OBJCOPY := $(PREFIX)objcopy
+PICASSO ?= $(DEVKITPRO_TOOLS)/picasso
+X3DS ?= $(DEVKITPRO_TOOLS)/3dsxtool
+SMDHTOOL ?= $(DEVKITPRO_TOOLS)/smdhtool
+
+BUILD := build/3ds
+OBJDIR := $(BUILD)/obj
+DIST := dist/3ds
+OUT_ELF := $(BUILD)/OptiCraft.elf
+OUT_3DSX := $(DIST)/OptiCraft.3dsx
+OUT_SMDH := $(DIST)/OptiCraft.smdh
+OUT_CIA := $(DIST)/OptiCraft.cia
+
+ARCH := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft -mword-relocations
+ARCH_LD := -march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft
+
+DEFINES := -DDSI_PLATFORM=1 -DDSI_3DS_BUILD=1 -DCTR_PLATFORM=1 -D__3DS__ \
+           -DNO_NETWORK -DPLATFORM_LOCAL_RESOURCES_ONLY=1 \
+           -DMC_LOG_LEVEL=1 -DDSI_FRAME_PHASES=0 -DDSI_HEAP_PROFILE=0 -DDSI_PERF_LOG=0
+
+INCLUDES := -Isrc/ctr/compat -Isrc -Isrc/ctr -Isrc/pc -Isrc/dsi \
+            -Isrc/net/minecraft/src \
+            -Iexternal/zlib -Iexternal/zlib/contrib/minizip -Iexternal/stb \
+            -I$(BUILD)/zconf -I$(BUILD) \
+            -I$(DEVKITPRO)/libctru/include -I$(DEVKITPRO)/portlibs/3ds/include
+
+WARN := -Wall -Wno-unused-parameter -Wno-unused-variable -Wno-unused-function \
+        -Wno-missing-field-initializers -Wno-sign-compare -Wno-format -Wno-switch
+
+CFLAGS := $(WARN) $(DEFINES) $(INCLUDES) $(ARCH) -O2 -g \
+          -ffunction-sections -fdata-sections \
+          -fno-math-errno -fno-trapping-math
+CXXFLAGS := $(WARN) $(DEFINES) $(INCLUDES) $(ARCH) -O2 -g -std=gnu++17 -fno-threadsafe-statics \
+            -frtti -ffunction-sections -fdata-sections \
+            -fno-math-errno -fno-trapping-math
+
+LDFLAGS := $(ARCH_LD) -specs=3dsx.specs \
+           -L$(DEVKITPRO)/libctru/lib -L$(DEVKITPRO)/portlibs/3ds/lib \
+           -Wl,--gc-sections -Wl,-Map,$(BUILD)/OptiCraft.map
+LIBS := -lcitro2d -lcitro3d -lctru -lm
+
+# ---- source selection ------------------------------------------------------
+ALL_CPP := $(shell find src/client src/java src/net src/util src/platform src/external src/dsi src/ctr -name '*.cpp' 2>/dev/null)
+SOURCES_CPP := $(shell (echo "$(ALL_CPP)" | tr ' ' '\n' \
+  | grep -Ev '^src/platform/(RenderAPI|RenderTerrainAPI)_(PC|GL|GX_WII|GS_PS2)\.cpp$$' \
+  | grep -Ev '^src/platform/audio/SoundManager_(PC|WII|PS2|DSI)\.cpp$$' \
+  | grep -Ev '^src/platform/(StorageBackend|InputBackend|LegacyControlPromptBackend|Resources|Diagnostics|GameSettingsBackend|PlatformUserSettings|Profiler|ClientProfilerBackend|ClientPlatformPolicy|ScreenshotBackend|RenderLightingProfile|TextureResidencyPolicy)_(PC|WII|PS2)\.cpp$$' \
+  | grep -Ev '^src/platform/storage/StorageBackend_(PC|WII|PS2)\.cpp$$' \
+  | grep -Ev '/(StatsSyncher|ThreadStatSyncherReceive|ThreadStatSyncherSend|MD5String|J_[A-Za-z0-9_]*)\.cpp$$' \
+  | grep -Ev '^src/dsi/(tools|probe|arm7|net|compat)/' \
+  | grep -Ev '^src/dsi/main_dsi\.cpp$$' \
+  | grep -Ev '^src/dsi/system/(DsiArm7Compress|DsiBootstrap|DsiCrashHandler|DsiEarlyMemory|DsiEarlyStorage|DsiEarlyVideo|DsiSampleProfiler|DsiStdExcept)\.cpp$$' \
+  | grep -Ev '^src/dsi/minecraft/DsiTopText\.cpp$$' \
+  | grep -v '^$$') ; echo src/dsi/net/GuiDsiLan.cpp)
+
+ALL_C := $(shell find src/client src/java src/net src/util src/platform src/external src/dsi src/ctr -name '*.c' 2>/dev/null)
+SOURCES_C := $(shell echo "$(ALL_C)" | tr ' ' '\n' \
+  | grep -Ev '^src/dsi/(tools|probe|arm7|net|compat)/' \
+  | grep -Ev '^src/platform/storage/StorageBackend_(PC|WII|PS2)\.c$$' \
+  | grep -v '^$$')
+
+ZLIB_SRCS := external/zlib/adler32.c external/zlib/compress.c external/zlib/crc32.c \
+             external/zlib/deflate.c external/zlib/gzclose.c external/zlib/gzlib.c \
+             external/zlib/gzread.c external/zlib/gzwrite.c external/zlib/inflate.c \
+             external/zlib/infback.c external/zlib/inftrees.c external/zlib/inffast.c \
+             external/zlib/trees.c external/zlib/uncompr.c external/zlib/zutil.c
+SOURCES_C += $(ZLIB_SRCS)
+
+OBJS_CPP := $(patsubst %.cpp,$(OBJDIR)/%.cpp.o,$(SOURCES_CPP))
+OBJS_C := $(patsubst %.c,$(OBJDIR)/%.c.o,$(SOURCES_C))
+OBJS := $(OBJS_CPP) $(OBJS_C)
+DEPS := $(OBJS:.o=.d)
+
+ALL_DIRS := $(sort $(dir $(OBJS))) $(BUILD)/zconf
+
+.PHONY: all clean dirs
+
+all: $(OUT_3DSX) $(OUT_SMDH)
+
+dirs:
+	@mkdir -p $(ALL_DIRS) $(DIST)
+
+$(BUILD)/zconf/zconf.h: external/zlib/zconf.h.cmakein | dirs
+	sed -e 's/\#cmakedefine Z_PREFIX/\/* #undef Z_PREFIX *\//' \
+	    -e 's/\#cmakedefine Z_HAVE_UNISTD_H/\#define Z_HAVE_UNISTD_H/' $< > $@
+
+$(BUILD)/DsShader_shbin.bin $(BUILD)/DsShader_shbin.h: src/ctr/render/DsShader.v.pica | dirs
+	$(PICASSO) -o $(BUILD)/DsShader_shbin.bin -h $(BUILD)/DsShader_shbin.h $<
+
+$(BUILD)/DsShader_shbin_data.h: $(BUILD)/DsShader_shbin.bin cmake/DsShaderEmbed3ds.cmake
+	cmake -DDsShaderEmbed_INPUT=$(BUILD)/DsShader_shbin.bin \
+	      -DDsShaderEmbed_OUTPUT=$(BUILD)/DsShader_shbin_data.h \
+	      -DDsShaderEmbed_SYMBOL=DsShader_shbin \
+	      -P cmake/DsShaderEmbed3ds.cmake
+
+$(OBJDIR)/src/ctr/render/DsRender.cpp.o: $(BUILD)/DsShader_shbin.h $(BUILD)/DsShader_shbin_data.h
+$(OBJDIR)/external/zlib/%.c.o: $(BUILD)/zconf/zconf.h
+$(OBJS): | dirs
+
+$(OBJDIR)/%.cpp.o: %.cpp
+	@mkdir -p $(dir $@)
+	@echo "  CXX   $<"
+	@$(CXX) $(CXXFLAGS) -MMD -MP -c -o $@ $<
+
+$(OBJDIR)/%.c.o: %.c
+	@mkdir -p $(dir $@)
+	@echo "  CC    $<"
+	@$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+$(OUT_ELF): $(OBJS)
+	@echo "  LD    $@"
+	@$(LD) -o $@ $(OBJS) $(LDFLAGS) -Wl,--start-group $(LIBS) -Wl,--end-group
+
+$(OUT_SMDH): resources/3ds_icon.png | dirs
+	$(SMDHTOOL) --create "OptiCraft Heritage DS" "OptiCraft Heritage DS/DSi port - native 3DS" \
+	            "Danielpro9" resources/3ds_icon.png $@
+
+$(OUT_3DSX): $(OUT_ELF) $(OUT_SMDH)
+	@mkdir -p $(DIST)
+	$(X3DS) $(OUT_ELF) $@ --smdh=$(OUT_SMDH)
+
+# CIA packaging (uses .tools/makerom/makerom or makerom on PATH)
+MAKEROM ?= $(shell if [ -x .tools/makerom/makerom ]; then echo .tools/makerom/makerom; else command -v makerom 2>/dev/null || true; fi)
+$(OUT_CIA): $(OUT_ELF) $(OUT_SMDH)
+	@if [ -n "$(MAKEROM)" ] && [ -f resources/3ds_cia.rsf ] && [ -f resources/3ds_banner.bnr ]; then \
+	  $(MAKEROM) -v -f cia -o $@ -target t -exefslogo \
+	    -rsf resources/3ds_cia.rsf -elf $(OUT_ELF) -icon $(OUT_SMDH) \
+	    -banner resources/3ds_banner.bnr -major 1 -minor 0 -micro 0; \
+	else \
+	  echo "makerom/resources missing; skipping .cia"; \
+	fi
+
+cia: $(OUT_CIA)
+
+clean:
+	rm -rf $(BUILD) $(DIST)
+
+-include $(DEPS)
